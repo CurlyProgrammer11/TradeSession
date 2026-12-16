@@ -49,11 +49,11 @@ function MarketCard({ category, instruments, description }: MarketCardProps) {
           <Icon className="h-5 w-5" />
         </div>
 
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <p className="text-[11px] font-medium uppercase tracking-[0.16em] text-slate-500 sm:text-xs sm:tracking-[0.18em]">
             Market Category
           </p>
-          <h3 className="mt-1.5 text-lg font-semibold tracking-tight text-slate-50 sm:mt-2 sm:text-2xl">
+          <h3 className="mt-1.5 break-words text-base font-semibold leading-snug tracking-tight text-slate-50 sm:mt-2 sm:text-2xl sm:leading-tight">
             {config.label}
           </h3>
         </div>
