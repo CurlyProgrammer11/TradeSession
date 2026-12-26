@@ -1,0 +1,24 @@
+# TradeSession Edge Functions (Phase 3B.1 secure placeholders)
+#
+# SERVICE-TO-SERVICE AUTHENTICATION (official @supabase/server approach):
+# - Each function calls withSupabase({ auth: 'secret', cors: 'disabled',
+#   errors: { detailed: false } }, handler) in _shared/security.ts.
+# - auth: 'secret' validates the project's `default` secret key on the `apikey`
+#   header. Publishable keys and legacy JWT-style keys are rejected with 401.
+# - verify_jwt = false is REQUIRED for this mode because the platform-level
+#   verify_jwt check expects a user JWT on `Authorization`, which cron and other
+#   server-to-server callers do not send. verify_jwt = false is NOT authentication;
+#   withSupabase is the sole authorization gate.
+# - CORS is disabled in code (no wildcard browser origins) and no public health
+#   endpoint is exposed. Functions must never be invoked from React/browser code.
+# - Functions currently return 501 after successful authentication; no DB,
+#   provider, OpenAI, or push operations are implemented yet.
+
+[functions.collect-news]
+verify_jwt = false # Platform JWT check disabled; withSupabase({ auth: 'secret' }) authorizes
+
+[functions.analyze-news]
+verify_jwt = false # Platform JWT check disabled; withSupabase({ auth: 'secret' }) authorizes
+
+[functions.dispatch-notifications]
+verify_jwt = false # Platform JWT check disabled; withSupabase({ auth: 'secret' }) authorizes
