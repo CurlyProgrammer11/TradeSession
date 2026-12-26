@@ -114,21 +114,24 @@ Tables created:
 - When auth is introduced, add `user_id → auth.users` FKs and narrowly scoped RLS policies bound to `auth.uid() = user_id` (e.g., select/update `is_read` on own notifications; insert/update/delete own push subscriptions), with least-privilege grants.
 - **No public access policies** and **no `anon`/`authenticated` grants** are created now. Do not grant browser access before ownership rules and auth are in place.
 
-## 8) Edge Functions (authenticated placeholders — Phase 3B.1)
+## 8) Edge Functions (Phase 3B.1 security foundation / Phase 3B.2 ingestion)
 Created under `supabase/functions/`:
-- `collect-news` — future scheduled ingestion (Supabase Cron -> Edge Function). Authenticated 501 placeholder.
+- `collect-news` — server-side Finnhub Market News ingestion (Phase 3B.2), using `ctx.supabaseAdmin` inside the authenticated handler only.
 - `analyze-news` — future server-side OpenAI analysis. Authenticated 501 placeholder.
 - `dispatch-notifications` — future in-app/Web Push dispatch. Authenticated 501 placeholder.
 - `_shared/security.ts` — shared `withSupabase` authentication wrapper, request validation, JSON error responses.
+- `_shared/request-validation.ts` — Web-standard POST/64 KiB/content-type/UTF-8/JSON validation (unit-testable without Deno).
+- `_shared/providers/finnhub.ts` — Finnhub adapter (`GET /api/v1/news`, `X-Finnhub-Token` header).
+- `_shared/article-normalization.ts`, `_shared/news-ingestion.ts`, `_shared/collection-service.ts`, `_shared/news-types.ts` — normalization, duplicate-safe DB integration, and collection orchestration.
 - `_shared/env.ts` — server-side env name documentation/types only.
 
-No provider calls, no OpenAI calls, no DB reads/writes, no push delivery, and no fake analysis outputs are implemented. No public health endpoint exposes environment or database information.
+No OpenAI calls, no provider calls in `analyze-news`/`dispatch-notifications`, no push delivery, and no fake analysis outputs are implemented. No public health endpoint exposes environment or database information.
 
 ### How server-to-server authentication works (Phase 3B.1)
 - Each function uses the official `npm:@supabase/server@1` wrapper: `withSupabase({ auth: 'secret', cors: 'disabled', errors: { detailed: false } }, handler)` in `_shared/security.ts`.
 - `auth: 'secret'` validates the project’s **`default` secret key** on the `apikey` header using timing-safe comparison. Publishable keys (`sb_publishable_...`), arbitrary keys, invalid keys, and legacy `eyJ...` anon/service-role JWTs are rejected with **401** (`{ code, message }`, no `hint`/`details` and no secret material).
 - The Supabase Platform / CLI automatically injects `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEYS`, and `SUPABASE_SECRET_KEYS` into the function runtime. Function code never reads, prints, or hardcodes secret key values; no secret key is stored in `.env.local`, `.env.example`, or frontend code.
-- `ctx.supabase` / `ctx.supabaseAdmin` are intentionally unused in these placeholders. Future Phase 3B handlers should use `ctx.supabaseAdmin` only where privileged server-side DB access is required, and filter or scope every query carefully because it bypasses RLS.
+- `ctx.supabase` / `ctx.supabaseAdmin` are unused in the 501 placeholders (`analyze-news`, `dispatch-notifications`). `collect-news` uses `ctx.supabaseAdmin` strictly inside the authenticated handler for `public.news_articles` reads/inserts; every query must stay scoped because this client bypasses RLS.
 
 ### Why `verify_jwt = false` is used
 - The platform-level `verify_jwt` check expects a user JWT on `Authorization`. Cron jobs and other server-to-server callers send a secret API key on `apikey` and no user JWT, so `verify_jwt = false` is required to let those requests reach the function.
@@ -148,15 +151,26 @@ No provider calls, no OpenAI calls, no DB reads/writes, no push delivery, and no
 - **405 Method Not Allowed** — any method other than `POST` (`Allow: POST`).
 - **413 Payload Too Large** — body over 64 KiB (`Content-Length` or streamed).
 - **415 Unsupported Media Type** — non-empty body with non-`application/json` content type.
-- **400 Bad Request** — invalid `Content-Length`, invalid UTF-8, malformed JSON, or non-object JSON payload.
-- **501 Not Implemented** — authenticated, valid `POST` (including empty body); safe JSON body with `code: 'NOT_IMPLEMENTED'`, `status`, and `function` name only.
+- **400 Bad Request** — `INVALID_CONTENT_LENGTH`, `BODY_READ_FAILED`, invalid UTF-8, malformed JSON, or non-object JSON payload.
+- **501 Not Implemented** — authenticated, valid `POST` (including empty body) to `analyze-news` or `dispatch-notifications`; safe JSON body with `code: 'NOT_IMPLEMENTED'`, `status`, and `function` name only.
+- **200 / 429 / 502 / 503** — authenticated `POST` to `collect-news`; returns a structured ingestion summary (see below). Invalid body options return **400** `INVALID_OPTIONS`.
+
+### `collect-news` ingestion contract (Phase 3B.2 / 3B.2.1 hardening)
+- Server-only runtime secret: `FINNHUB_API_KEY` (set as a Supabase Edge Function secret; name-only empty placeholder in `.env.example`, never a real value there, and never in `VITE_*`, frontend, or logs). Missing key returns `503` `configuration_error` / `PROVIDER_NOT_CONFIGURED`.
+- Verified provider docs: `https://finnhub.io/docs/api/market-news`, `https://finnhub.io/docs/api/authentication`, and `https://finnhub.io/static/swagger.json` (`MarketNews` schema). Endpoint: `GET https://finnhub.io/api/v1/news?category=...&minId=...` with `X-Finnhub-Token` header (never in URL).
+- Optional JSON body: `{ "provider": "finnhub", "category": "general"|"forex"|"crypto"|"merger", "minId": <non-negative integer>, "maxArticles": 1..100 }`. Empty body defaults to `category: 'general'`, `maxArticles: 100`.
+- Provider response is bounded to **2 MiB** via `Content-Length` check and cumulative stream read with reader cancellation (`PROVIDER_RESPONSE_TOO_LARGE`), with a 10s timeout (`PROVIDER_TIMEOUT`). HTTP 429 returns `429` / `PROVIDER_RATE_LIMITED` with a bounded `retry-after` header when parseable; other provider errors return `502` with stable codes only (`PROVIDER_AUTH_ERROR`, `PROVIDER_UNAVAILABLE`, `PROVIDER_HTTP_ERROR`, `PROVIDER_NETWORK_ERROR`, `PROVIDER_BODY_READ_FAILED`, `PROVIDER_INVALID_JSON`, `PROVIDER_INVALID_RESPONSE`). No provider response body or credential is echoed.
+- Normalizes headline, `http(s)` URL (canonicalized for dedupe with tracking params stripped and query sorted), summary, publisher (`source`), author, UNIX-seconds `datetime` → `published_at`, `image`, `related` symbols, SHA-256 URL fingerprint, and raw provider metadata. Malformed articles are skipped safely and counted in `invalidArticlesSkipped`.
+- Dedupe uses existing `news_articles` uniqueness indexes (`provider_article_uidx`, `provider_source_url_uidx`, `canonical_fingerprint_uidx`), batched pre-checks, and per-row `23505` conflict handling with canonical lookup/retry. Only recognized dedupe constraints count as duplicates; unknown `23505` constraints fail with `DB_UNIQUE_CONFLICT`. Mixed-provider batches are rejected with `MIXED_PROVIDER_BATCH`. `first_seen_at` and `processed_at` share the same retrieved timestamp. No schema or constraint changes.
+- Summary fields: `status`, `provider`, `articlesFetched`, `articlesInserted`, `duplicatesSkipped`, `invalidArticlesSkipped`, `failedOperations`, `collectedAt`, `errors` (safe codes only).
+- Unit tests: `node --test tests/newsIngestion.test.ts` (no Docker or Supabase runtime required).
 
 ## 9) Future scheduled news ingestion (design target)
-- Supabase Cron triggers `collect-news` Edge Function on a schedule.
-- Function fetches provider news (Finnhub/Alpha Vantage first candidates; Trading Economics optional later) via server-side adapters.
-- Normalize + dedupe using URL/provider ID/fingerprint; record `published_at`, `first_seen_at`, `processed_at`.
+- Supabase Cron triggers `collect-news` Edge Function on a schedule (still pending; no Cron configured yet).
+- Ingestor uses the modular adapter interface (`NewsProviderAdapter`); Finnhub is implemented, Alpha Vantage/Trading Economics are future adapters.
+- Normalize + dedupe using URL/provider ID/fingerprint; record `published_at`, `processed_at`.
 - Store source metadata/links; do not treat old articles as breaking news.
-- Trigger analysis/notification pipelines server-side only.
+- Trigger analysis/notification pipelines server-side only after their own phases.
 - **Do not claim real-time or scalp-ready performance until source latency is tested.**
 
 ## 10) Local development workflow
@@ -173,9 +187,9 @@ No provider calls, no OpenAI calls, no DB reads/writes, no push delivery, and no
 - **Auth ownership:** `notifications.user_id` and `push_subscriptions.user_id` gain `auth.users` FKs and `auth.uid()`-scoped RLS policies only when authentication is introduced.
 
 ## 11) Remaining Phase 3B / external setup (not performed)
-- Deploy the three authenticated placeholder functions only after local security testing is approved; they currently return 501 and have no business logic.
-- Implement ingestors with the documented `ON CONFLICT` branching, canonical fingerprint pre-check, and `23505` race handling; keep provider keys server-side.
-- Obtain/configure provider API keys (Finnhub/Alpha Vantage/Trading Economics) when ready.
+- Deploy `collect-news` and the two 501 placeholders only after local security testing is approved; `analyze-news` and `dispatch-notifications` still return 501.
+- Keep provider keys server-side; configure `FINNHUB_API_KEY` as a Supabase Edge Function secret before live collection (not done here).
+- Add additional provider adapters (Alpha Vantage/Trading Economics) when needed, following `NewsProviderAdapter`.
 - Configure OpenAI API key/model server-side.
 - Generate VAPID keys for Web Push (server-side private key) and define auth + `auth.uid()` ownership before browser notification/subscription access.
 - Decide and test source freshness/latency before any “real-time/scalp-ready” claim.
